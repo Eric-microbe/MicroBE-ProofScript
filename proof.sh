@@ -117,6 +117,7 @@ CNT="$(inv_read -- marina_count | tr -d '"')"
 say "# proof run $RUN_TS · network=$NETWORK · contract=$CM · admin=$ADMIN_G · marinas=$CNT"
 
 MID="$(inv_read -- get_marina_by_borne --borne-id "$BORNE_ID" | tr -d '"')"
+BORNE_ABSENT=0; [[ "$MID" =~ ^[0-9]+$ ]] || BORNE_ABSENT=1   # null read = borne needs registering
 if [[ ! "$MID" =~ ^[0-9]+$ ]]; then
   say "── setup: fresh proof marina ──"
   "$ST" tx new set-options --source proof-issuer \
@@ -143,7 +144,9 @@ W_C="$(marina_field "$MID" water)"; E_C="$(marina_field "$MID" elec)"
     --durability persistent \
     --key "{\"vec\":[{\"symbol\":\"Borne\"},{\"string\":\"$BORNE_ID\"}]}" \
     --ledgers-to-extend $TTL_LEDGERS_30D >>"$RAWLOG" 2>&1 || true
-inv "$ADMIN_IDENT" register_borne --marina-id "$MID" --borne-id "$BORNE_ID" >/dev/null 2>&1 || true
+if [ "$BORNE_ABSENT" -eq 1 ]; then   # borne not registered yet (fresh run)
+  inv "$ADMIN_IDENT" register_borne --marina-id "$MID" --borne-id "$BORNE_ID" >/dev/null
+fi
 say "        tariffs reset to baseline W=$BASE_TARIFF_W E=$BASE_TARIFF_E"
 inv "$ADMIN_IDENT" set_tariff --marina-id "$MID" \
     --tariff-water "$BASE_TARIFF_W" --tariff-elec "$BASE_TARIFF_E" >/dev/null
