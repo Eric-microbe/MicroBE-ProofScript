@@ -1,0 +1,4 @@
+# local state — never published
+.env
+data/
+*.log
