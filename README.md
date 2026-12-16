@@ -1,5 +1,7 @@
 # MicroBE — on-chain proof kit (CreditManager)
 
+[![on-chain proof](https://github.com/MrPinut/MicroBE-proof/actions/workflows/proof.yml/badge.svg)](https://github.com/MrPinut/MicroBE-proof/actions/workflows/proof.yml)
+
 Public, **zero-secret** evidence that the **CreditManager** contract works end to end.
 This repo ships the **exact contract binary** (`contracts/credit_manager.wasm`, sha256
 stamped in `bindings/credit_manager.rs` and asserted by the script), **generated client
@@ -51,6 +53,10 @@ bash proof.sh
 ```
 
 - Works on a completely fresh machine: the script configures the network default itself.
+- **CI**: every push + manual "Run workflow" executes the whole kit on a clean GitHub
+  runner (pinned CLI 30.0.1) — a fresh contract + throwaway keys every run; the
+  generated `REPORT.md` + raw logs are attached to the run page as an artifact.
+  No secrets are configured on the repository at all.
 - Generated identities (admin, EURC issuer, proof issuer, boaters) accumulate in the
   stellar keystore (`~/.config/stellar`) — cleanup with `stellar keys rm <name>`.
 - `PROOF_MODE=live` resolves identities from the local **stellar keystore** first, then

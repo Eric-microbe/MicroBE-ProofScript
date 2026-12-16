@@ -1,0 +1,42 @@
+name: on-chain proof
+
+# Reproducibility CI: every run is a FULLY SELF-CONTAINED proof execution.
+# No secrets exist here — the script generates its own throwaway admin + EURC
+# stand-in, deploys a fresh CreditManager from the wasm committed in this repo
+# (sha256-asserted) and runs the whole reviewer checklist against it.
+# Production keys / contracts are never referenced by CI.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:   # reviewer button: "Run workflow"
+  schedule:
+    - cron: '0 6 * * 1'   # weekly heartbeat so the badge stays current
+
+jobs:
+  proof:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install stellar CLI (pinned 30.0.1 — same build the kit was verified with)
+        run: |
+          curl -sSfL -o /tmp/stellar.tar.gz \
+            https://github.com/stellar/stellar-cli/releases/download/v30.0.1/stellar-cli-30.0.1-x86_64-unknown-linux-gnu.tar.gz
+          mkdir -p "$HOME/.local/bin"
+          tar -xzf /tmp/stellar.tar.gz -C "$HOME/.local/bin"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          stellar --version
+
+      - name: Run the proof (self mode — no keys)
+        run: bash proof.sh
+
+      - name: Upload report + raw logs
+        uses: actions/upload-artifact@v4
+        with:
+          name: proof-report
+          path: |
+            REPORT.md
+            data/
+          retention-days: 90

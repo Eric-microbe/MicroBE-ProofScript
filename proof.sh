@@ -309,6 +309,7 @@ echo "| Field | Value |"
 echo "|---|---|"
 echo "| Runtime | $(date -u +'%Y-%m-%d %H:%M UTC') |"
 echo "| Network | \`$NETWORK\` |"
+echo "| Toolchain | \`$("$ST" --version | head -1)\` · $(uname -sr) |"
 if [ "$MODE" = self ]; then
 echo "| Contract | \`$CM\` — freshly deployed this run from the committed wasm (sha256 \`$WASM_SHA256\`, same build as the live instance) |"
 else
