@@ -1,10 +1,28 @@
 # MicroBE — on-chain proof kit (CreditManager)
 
-Public evidence that the deployed **CreditManager** testnet contract works end to end.
-This repo ships **generated client bindings** (contract interface, no private source)
-plus **proof.sh** — a script that drives the *live* testnet contract through the full
-marina lifecycle, asserts every expected on-chain effect, and writes `REPORT.md`
-with explorer links for every transaction.
+Public, **zero-secret** evidence that the **CreditManager** contract works end to end.
+This repo ships the **exact contract binary** (`contracts/credit_manager.wasm`, sha256
+stamped in `bindings/credit_manager.rs` and asserted by the script), **generated client
+bindings** (interface only, no private source) and **proof.sh** — a script that runs the
+full marina lifecycle against Stellar **testnet**, asserts every expected on-chain effect,
+and writes `REPORT.md` with explorer links for every transaction.
+
+```bash
+bash proof.sh    # needs only: stellar CLI >= 30, jq, curl — no keys, no setup
+```
+
+## How a run works (default `self` mode — no keys involved)
+
+1. Generates its own throwaway admin + EURC stand-in (fresh funded testnet wallets).
+2. Deploys the CreditManager **from the wasm committed in this repo** (sha256-verified:
+   `ad629f4f…59f` — bit-identical to the long-lived testnet instance of the production
+   demo), `initialize`s it, sets the operator, funds it 1000 EURC.
+3. Sets up its dedicated proof marina + bollard (`PB-PROOF-1`), mints fresh boater
+   wallets every run, then **re-runs the whole reviewer checklist against that contract**.
+
+Nothing is shared with production state; nothing in this repo is a secret.
+`PROOF_MODE=live` instead re-verifies the **long-lived** instance (operator mode — needs
+its keys in the keystore or `.env`; not part of this repo). Testnet only.
 
 ## What it proves (review checklist coverage)
 
@@ -19,35 +37,35 @@ with explorer links for every transaction.
 
 ## How to read REPORT.md
 
-`REPORT.md` is the output of the latest run. Each row links to testnet explorer
-(stellar.expert) where the **raw transaction is independently verifiable** — source
-accounts, invoked function, amounts and effects are all public. The asserts compare
-**real before/after balances** read from the SAC token contracts; any mismatch exits
-non-zero and no report is written.
+Each run rewrites `REPORT.md` (self mode) with its fresh contract id, the sha256 of the
+wasm it deployed, and one row per scenario — each row links to stellar.expert where the
+**raw transaction is independently verifiable** (source accounts, invoked function,
+amounts, effects). Asserts compare **real before/after balances** read from the SAC
+token contracts; any mismatch exits non-zero and no report is written.
 
 ## Run it yourself
 
 ```bash
-# pre-requisites: stellar CLI >= 30 (stellar network use testnet once), jq, curl
+# prerequisites: stellar CLI >= 30 (https://stellar.org), jq, curl
 bash proof.sh
 ```
 
-- Fresh boater wallets are created every run (friendbot-funded) with authorized
-  trustlines; TESTEURC is minted to them as the on-ramp stand-in.
-- The script registers/uses its **own dedicated proof marina & bollard** (`PB-PROOF-1`)
-  — it never touches any other marina's state.
-- Identities resolve from the local **stellar keystore** first; set them via `.env`
-  (see `.env.example`) when absent. Testnet only.
+- Works on a completely fresh machine: the script configures the network default itself.
+- Generated identities (admin, EURC issuer, proof issuer, boaters) accumulate in the
+  stellar keystore (`~/.config/stellar`) — cleanup with `stellar keys rm <name>`.
+- `PROOF_MODE=live` resolves identities from the local **stellar keystore** first, then
+  `.env` secrets (see `.env.example`, never committed). Testnet only.
 - Raw CLI outputs of the last run are archived under `data/` (gitignored).
 
-## Auth model (why the admin key is needed)
+## Auth model (why a run needs an admin key at all)
 
 The CreditManager gates all state changes:
 `admin` → mint / batch / refund / tariffs / cash-out / borne registration,
 `operator` → `consume_credits`. Boaters sign **only** their own EURC deposit.
-Because the deployed contract is closed (no permissionless paths), the proof run
-must be signed by the admin identity — which is why the evidence is anchored to
-**public explorer links** rather than asking anyone to trust the script itself.
+Because the deployed contract is closed (no permissionless paths), any proof run must
+be signed by an admin identity — in `self` mode it's a throwaway wallet minted by the
+run itself, so **no real key is ever exposed**. The evidence is anchored to public
+explorer links rather than asking anyone to trust the script.
 
 ## Contract interface
 

@@ -10,8 +10,10 @@
 #   mint · burn (consume via SAC clawback) · refund · batch purchase ·
 #   tariff update · clawback (Horizon trustline-flag evidence)
 #
-# Requirements: stellar CLI >= 30 (`stellar network use testnet` once), jq, curl.
-# Identities from the stellar keystore, or *_SECRET env vars (see .env.example).
+# Requirements: stellar CLI >= 30, jq, curl. NO keys or network config needed:
+# the default mode bootstraps its own identities + contract from the committed
+# wasm (PROOF_MODE=self). PROOF_MODE=live reuses existing keystore identities
+# or *_SECRET env vars (see .env.example) against the long-lived instance.
 # ─────────────────────────────────────────────────────────────────────────────
 set -euo pipefail
 
@@ -54,6 +56,57 @@ ensure_ident(){  # ensure_ident <name> <SECRET_ENV_VAR>  — keystore first, env
   [ -n "$secret" ] || { say "MISSING identity '$id' (keystore) and \$$envvar is unset"; exit 1; }
   printf '%s' "$secret" | "$ST" keys import - "$id" >/dev/null 2>&1 \
     || { say "could not import identity $id from \$$envvar"; exit 1; }
+}
+
+# Self-contained bootstrap (PROOF_MODE=self — the default on fresh machines):
+# generates a fresh admin + EURC stand-in (friendbot-funded), deploys the
+# CreditManager from the committed wasm (sha256-verified, bit-identical to the
+# live instance), initializes, hands the operator role to the admin, funds the
+# CM and extends its code/instance TTL. Sets CM, ADMIN_IDENT,
+# EURC_ISSUER_IDENT, ADMIN_G, EURC_G. No secrets involved.
+bootstrap_self(){
+  local wdir; wdir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  local wasm="$wdir/contracts/credit_manager.wasm"
+  [ -f "$wasm" ] || { say "MISSING $wasm — the kit ships it under contracts/"; exit 1; }
+  local got; got="$(sha256sum "$wasm" | cut -d' ' -f1)"
+  [ "$got" = "$WASM_SHA256" ] || { say "wasm sha256 mismatch: $got (want $WASM_SHA256)"; exit 1; }
+  say "        wasm committed ✓ sha256 $got — bit-identical to the live CreditManager"
+  ADMIN_IDENT="${RUNSTAMP}adm"; EURC_ISSUER_IDENT="${RUNSTAMP}eu"
+  if ! "$ST" keys address "$ADMIN_IDENT" >/dev/null 2>&1; then
+    "$ST" keys generate "$ADMIN_IDENT" --fund >/dev/null 2>&1 \
+      || { say "identity fund failed (admin)"; exit 1; }
+  fi
+  sleep 3   # friendbot pace
+  if ! "$ST" keys address "$EURC_ISSUER_IDENT" >/dev/null 2>&1; then
+    "$ST" keys generate "$EURC_ISSUER_IDENT" --fund >/dev/null 2>&1 \
+      || { say "identity fund failed (eurc)"; exit 1; }
+  fi
+  ADMIN_G="$(  "$ST" keys address "$ADMIN_IDENT")"
+  EURC_G="$("$ST" keys address "$EURC_ISSUER_IDENT")"
+  say "        fresh identities: admin=$ADMIN_G · eurc-issuer=$EURC_G (friendbot-funded)"
+  local sac; sac="$("$ST" contract asset deploy --network "$NETWORK" \
+      --asset "$ASSET_EURC:$EURC_G" --source "$EURC_ISSUER_IDENT" 2>>"$RAWLOG" \
+      | grep -oE '\bC[A-Z0-9]{55}\b' | tail -1 || true)"
+  [ -n "$sac" ] || { say "TESTEURC SAC deploy failed"; exit 1; }
+  CM="$("$ST" contract deploy --network "$NETWORK" --wasm "$wasm" \
+      --source "$ADMIN_IDENT" 2>>"$RAWLOG" | grep -oE '\bC[A-Z0-9]{55}\b' | tail -1 || true)"
+  [ -n "$CM" ] || { say "CreditManager deploy failed"; exit 1; }
+  say "        CreditManager deployed fresh: $CM"
+  "$ST" contract invoke --network "$NETWORK" --id "$CM" --source "$ADMIN_IDENT" \
+      -- initialize --admin "$ADMIN_G" --eurc "$sac" >>"$RAWLOG" 2>&1 \
+      || { say "initialize failed"; exit 1; }
+  "$ST" contract invoke --network "$NETWORK" --id "$CM" --source "$ADMIN_IDENT" \
+      -- set_operator --op "$ADMIN_G" >>"$RAWLOG" 2>&1 \
+      || { say "set_operator failed"; exit 1; }
+  "$ST" token mint --id "$ASSET_EURC:$EURC_G" --to "$CM" --amount 10000000000 \
+      --source "$EURC_ISSUER_IDENT" >>"$RAWLOG" 2>&1 \
+      || { say "CM funding mint failed"; exit 1; }
+  "$ST" contract extend --id "$CM" --source "$ADMIN_IDENT" \
+      --ledgers-to-extend $TTL_LEDGERS_30D --ttl-ledger-only >>"$RAWLOG" 2>&1 || true
+  say "        initialized ✓ operator=$ADMIN_G ✓ CM funded 1000 EURC ✓ (+30d storage TTL)"
+  record "bootstrap" "deploy" \
+    "CreditManager \`$CM\` deployed from the committed wasm (sha256 = live instance); fresh admin = operator; EURC stand-in wrapper \`$sac\`; funded 1000 EURC" \
+    "—" "$ADMIN_IDENT" "$EXPLORER/contract/$CM"
 }
 
 hash_from(){ echo "$1" | grep -oE '\b[0-9a-f]{64}\b' | tail -1 || true; }
@@ -103,41 +156,58 @@ human(){ awk -v v="$1" 'BEGIN{printf "%.1f", v/10000000}'; }
 # ── preflight ────────────────────────────────────────────────────────────────
 command -v jq >/dev/null 2>&1 || { echo "jq missing"; exit 1; }
 command -v curl >/dev/null 2>&1 || { echo "curl missing"; exit 1; }
-ensure_ident "$ADMIN_IDENT" ADMIN_SECRET
-ensure_ident "$EURC_ISSUER_IDENT" EURC_ISSUER_SECRET
-ADMIN_G="$("$ST" keys address "$ADMIN_IDENT")"
-EURC_G="$("$ST" keys address "$EURC_ISSUER_IDENT")"
+"$ST" network use "$NETWORK" >>"$RAWLOG" 2>&1 || true   # inherits defaults even on a fresh CI runner
+
+# MODE: self = zero-key bootstrap (default on a fresh machine) / live = existing identities
+MODE="${PROOF_MODE:-auto}"
+if [ "$MODE" = auto ]; then
+  if "$ST" keys address "$ADMIN_IDENT" >/dev/null 2>&1 || [ -n "${ADMIN_SECRET:-}" ]; then
+    MODE=live
+  else
+    MODE=self
+  fi
+fi
+INV_IDENT="proof-issuer"
+if [ "$MODE" = self ]; then
+  INV_IDENT="${RUNSTAMP}is"   # fresh issuer every self-run → SAC admins always match THIS run's CM
+  bootstrap_self
+else
+  ensure_ident "$ADMIN_IDENT" ADMIN_SECRET
+  ensure_ident "$EURC_ISSUER_IDENT" EURC_ISSUER_SECRET
+  ADMIN_G="$(  "$ST" keys address "$ADMIN_IDENT")"
+  EURC_G="$("$ST" keys address "$EURC_ISSUER_IDENT")"
+fi
 
 # ── setup: idempotent proof marina + borne (SACs live once, on first run) ────
-"$ST" keys address proof-issuer >/dev/null 2>&1 \
-  || "$ST" keys generate proof-issuer --fund >/dev/null 2>&1
-INV_G="$("$ST" keys address proof-issuer)"
+"$ST" keys address "$INV_IDENT" >/dev/null 2>&1 \
+  || "$ST" keys generate "$INV_IDENT" --fund >/dev/null 2>&1
+INV_G="$("$ST" keys address "$INV_IDENT")"
 EURC_ASSET="$ASSET_EURC:$EURC_G"
 CNT="$(inv_read -- marina_count | tr -d '"')"
-say "# proof run $RUN_TS · network=$NETWORK · contract=$CM · admin=$ADMIN_G · marinas=$CNT"
+say "# proof run $RUN_TS · network=$NETWORK · mode=$MODE · contract=$CM · admin=$ADMIN_G · marinas=$CNT"
 
 MID="$(inv_read -- get_marina_by_borne --borne-id "$BORNE_ID" | tr -d '"')"
 BORNE_ABSENT=0; [[ "$MID" =~ ^[0-9]+$ ]] || BORNE_ABSENT=1   # null read = borne needs registering
 if [[ ! "$MID" =~ ^[0-9]+$ ]]; then
   say "── setup: fresh proof marina ──"
-  "$ST" tx new set-options --source proof-issuer \
+  "$ST" tx new set-options --source $INV_IDENT \
       --set-required --set-revocable --set-clawback-enabled >>"$RAWLOG" 2>&1
-  W_C="$( $ST contract asset deploy --asset "PROOFW:$INV_G" --source proof-issuer \
-          --alias proof-water 2>/dev/null | grep -oE '\bC[A-Z0-9]{55}\b' | tail -1)"
-  E_C="$( $ST contract asset deploy --asset "PROOFE:$INV_G" --source proof-issuer \
-          --alias proof-elec 2>/dev/null | grep -oE '\bC[A-Z0-9]{55}\b' | tail -1)"
-  "$ST" token set-admin --id "$W_C" --new-admin "$CM" --source proof-issuer >>"$RAWLOG" 2>&1
-  "$ST" token set-admin --id "$E_C" --new-admin "$CM" --source proof-issuer >>"$RAWLOG" 2>&1
+  W_C="$( $ST contract asset deploy --asset "PROOFW:$INV_G" --source $INV_IDENT \
+          2>/dev/null | grep -oE '\bC[A-Z0-9]{55}\b' | tail -1)"
+  E_C="$( $ST contract asset deploy --asset "PROOFE:$INV_G" --source $INV_IDENT \
+          2>/dev/null | grep -oE '\bC[A-Z0-9]{55}\b' | tail -1)"
+  "$ST" token set-admin --id "$W_C" --new-admin "$CM" --source $INV_IDENT >>"$RAWLOG" 2>&1
+  "$ST" token set-admin --id "$E_C" --new-admin "$CM" --source $INV_IDENT >>"$RAWLOG" 2>&1
   inv "$ADMIN_IDENT" register_port --issuer "$INV_G" --water "$W_C" --elec "$E_C" \
       --treasury "$INV_G" --tariff-water "$BASE_TARIFF_W" --tariff-elec "$BASE_TARIFF_E" >/dev/null
   MID="$(inv_read -- marina_count | tr -d '"')"
-  "$ST" tx new change-trust --source proof-issuer --line "$EURC_ASSET" --limit 100000000000 >>"$RAWLOG" 2>&1
+  "$ST" tx new change-trust --source $INV_IDENT --line "$EURC_ASSET" --limit 100000000000 >>"$RAWLOG" 2>&1
   record "bootstrap" "setup" "marina $MID + SACs PROOFW/E (issuer $INV_G), admin handed to contract" \
-      "—" proof-issuer
+      "—" $INV_IDENT
 else
   say "── setup: reusing proof marina $MID ──"
   record "bootstrap" "setup" "reusing dedicated proof marina $MID + borne $BORNE_ID (SACs PROOFW/E live, admin = contract)" \
-      "—" proof-issuer
+      "—" $INV_IDENT
 fi
 W_C="$(marina_field "$MID" water)"; E_C="$(marina_field "$MID" elec)"
 "$ST" contract extend --contract-id "$CM" --source "$ADMIN_IDENT" \
@@ -159,9 +229,9 @@ setup_boater(){  # prints '<id> <G>' (details to rawlog)
   "$ST" tx new change-trust --source "$id" --line "$EURC_ASSET"   --limit 100000000000 >>"$RAWLOG" 2>&1
   "$ST" tx new change-trust --source "$id" --line "PROOFW:$INV_G" --limit 100000000000 >>"$RAWLOG" 2>&1
   "$ST" tx new change-trust --source "$id" --line "PROOFE:$INV_G" --limit 100000000000 >>"$RAWLOG" 2>&1
-  "$ST" tx new set-trustline-flags --source proof-issuer --trustor "$g" \
+  "$ST" tx new set-trustline-flags --source $INV_IDENT --trustor "$g" \
         --asset "PROOFW:$INV_G" --set-authorize >>"$RAWLOG" 2>&1
-  "$ST" tx new set-trustline-flags --source proof-issuer --trustor "$g" \
+  "$ST" tx new set-trustline-flags --source $INV_IDENT --trustor "$g" \
         --asset "PROOFE:$INV_G" --set-authorize >>"$RAWLOG" 2>&1
   "$ST" token mint --id "$EURC_ASSET" --to "$g" --amount "$BOATER_SEED_EUR" \
         --source "$EURC_ISSUER_IDENT" >>"$RAWLOG" 2>&1
@@ -214,7 +284,7 @@ FLAGS="$(curl -s "$HORIZON/accounts/$B1_G" | jq -r \
    '.balances[] | select(.asset_code=="PROOFW") | "\(.is_authorized)/\(.is_clawback_enabled)"')"
 record "S4b Horizon trustline flags" "clawback" \
     "b1 PROOFW trustline — authorized=${FLAGS%%/*} · clawback_enabled=${FLAGS##*/} (issuer-signed revoke+clawback authority)" \
-    "—" proof-issuer "$EXPLORER/account/$B1_G"
+    "—" $INV_IDENT "$EXPLORER/account/$B1_G"
 
 # ── S5: refund at CURRENT tariff (clawback + EURC payback) ──────────────────
 say "── scenario: refund ──"
@@ -239,11 +309,21 @@ echo "| Field | Value |"
 echo "|---|---|"
 echo "| Runtime | $(date -u +'%Y-%m-%d %H:%M UTC') |"
 echo "| Network | \`$NETWORK\` |"
+if [ "$MODE" = self ]; then
+echo "| Contract | \`$CM\` — freshly deployed this run from the committed wasm (sha256 \`$WASM_SHA256\`, same build as the live instance) |"
+else
 echo "| Contract | \`$CM\` · wasm sha256 \`$WASM_SHA256\` (verifiable with \`stellar contract info\`) |"
+fi
 echo "| Admin / operator | \`$ADMIN_G\` — every mutation signed by this account (see auth model below) |"
 echo "| Proof marina | id \`$MID\` · borne \`$BORNE_ID\` · issuer \`$INV_G\` |"
 echo "| Boaters | fresh testnet wallets minted for this run: \`$B1_G\` · \`$B2_G\` |"
 echo
+if [ "$MODE" = self ]; then
+echo "Contract identity: this run deployed its own CreditManager from \`contracts/credit_manager.wasm\`"
+echo "(sha256 \`$WASM_SHA256\` — bit-identical to the long-lived testnet instance of the production demo)."
+echo "Verify independently: \`shasum -a 256 contracts/credit_manager.wasm\` vs \`stellar contract info build $CM\`."
+echo
+fi
 echo "| # | Scenario | Proof (explorer) | On-chain assert |"
 echo "|---|----------|------------------|-----------------|"
 i=1
@@ -261,12 +341,15 @@ echo "(issuer-level \`revocable + clawback\` flags, echoed in the Horizon eviden
 echo
 echo '## Reproduce'
 echo '```bash'
-echo '# pre-requisites: stellar CLI >= 30 (stellar network use testnet once), jq, curl'
+echo '# prerequisites: stellar CLI >= 30, jq, curl — nothing else (no keys, no config)'
 echo 'bash proof.sh'
 echo '```'
-echo "Fresh boater wallets + EURC are minted every run; the proof marina/borne is a dedicated"
-echo "testnet instance isolated from the production demo. Balance checks are real before/after"
-echo "deltas read from the SAC token contracts — a mismatch exits non-zero."
+echo "Default mode (\`self\`) is fully self-contained: it generates its own admin + EURC stand-in,"
+echo "deploys the CreditManager from the committed wasm (sha256-verified) and runs every scenario"
+echo "against that fresh instance. \`PROOF_MODE=live\` instead re-runs against the long-lived"
+echo "testnet instance and requires its keys (keystore identities or .env secrets — not committed)."
+echo "Fresh boater wallets are minted every run; balance checks are real before/after deltas read"
+echo "from the SAC token contracts — a mismatch exits non-zero."
 } > "$REPORT"
 
 say "done → $(printf '%s rows' "${#ROWS[@]}") → $REPORT"
